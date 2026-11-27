@@ -1,5 +1,5 @@
 /*
- * ESP32 Alarm Clock  (ESP32 Dev Module / WROOM-32)  -  v4
+ * ESP32 Alarm Clock  (ESP32 Dev Module / WROOM-32)  -  FINAL
  * -----------------------------------------------------------
  * ALARM button (GPIO 26) does everything:
  *   While ringing:
@@ -12,7 +12,7 @@
  * 5 buttons total; GPIO 27 unused.
  *
  * Hardware:
- *   - DS3231 RTC ................ hardware I2C Wire (SDA=21, SCL=22, shared with OLED)
+ *   - DS3231 RTC ................ I2C bus 1 (SDA=18, SCL=19, shared with 7-segment)
  *   - SH1106 1.3" OLED .......... software I2C (SDA=21, SCL=22)
  *   - Adafruit 1.2" 7-segment ... I2C bus 1 (SDA=18, SCL=19), addr 0x70
  *   - SD card breakout .......... SPI: CS=5, SCK=13, MOSI=23, MISO=34
@@ -27,6 +27,7 @@
  *            Preferences, SPI, SD, ESP32-audioI2S (schreibfaul1)
  */
 
+#include <esp_system.h>
 #include <Wire.h>
 #include <U8g2lib.h>
 #include <RTClib.h>
@@ -38,9 +39,9 @@
 #include "Audio.h"          // ESP32-audioI2S by schreibfaul1
 
 // ---------------- Pins ----------------
-#define OLED_SDA   21       // shared: OLED (software I2C) + DS3231 (Wire)
+#define OLED_SDA   21       // OLED only (software I2C)
 #define OLED_SCL   22
-#define BUS1_SDA   18       // 7-segment backpack
+#define BUS1_SDA   18       // 7-segment backpack + DS3231 RTC
 #define BUS1_SCL   19
 
 #define BTN_SET    32
@@ -95,6 +96,8 @@ Button buttons[BTN_COUNT] = {
   {BTN_BRIGHT,false}
 };
 
+const char* buttonNames[BTN_COUNT] = {"SET", "HOUR", "MIN", "ALARM", "BRIGHT"};
+
 const uint32_t DEBOUNCE_MS  = 30;
 const uint32_t LONGPRESS_MS = 3000;
 
@@ -114,8 +117,10 @@ void updateButtons() {
       if (r == LOW) {                       // just pressed down
         b.pressStartMs = ms;
         b.longFired = false;
+        Serial.printf("[BTN] %s pressed\n", buttonNames[i]);
         if (!b.useLongPress) b.shortEvent = true;   // fire immediately
       } else {                              // just released
+        Serial.printf("[BTN] %s released (held %lu ms)\n", buttonNames[i], ms - b.pressStartMs);
         if (b.useLongPress && !b.longFired) b.shortEvent = true;
       }
     }
@@ -125,6 +130,7 @@ void updateButtons() {
         (ms - b.pressStartMs) >= LONGPRESS_MS) {
       b.longFired = true;
       b.longEvent = true;
+      Serial.printf("[BTN] %s LONG HOLD fired\n", buttonNames[i]);
     }
   }
 }
@@ -154,16 +160,20 @@ int  snoozeMin    = 0;
 const int SNOOZE_MINUTES = 9;
 
 int  setHour = 0, setMin = 0;         // scratch values while setting time
+bool setTimeChanged = false;          // true once HOUR+/MIN+ pressed in SET TIME
 uint32_t lastFiredKey = 0;            // prevents refiring in the same minute
 
-// Brightness: index into levels table, applied to 7-seg and OLED contrast
+// Brightness: index into levels table, applied to 7-segment and OLED contrast
 const uint8_t brightLevels[] = {1, 4, 8, 12, 15};
 const int NUM_BRIGHT = sizeof(brightLevels);
 int brightIdx = NUM_BRIGHT - 1;
 
 bool sdOk = false;
-bool haveSound = false;
-const char* soundFile = nullptr;
+bool audioAvailable = false;   // false if Audio lib failed to init (e.g. no PSRAM)
+
+#define MAX_SOUND_FILES 20
+char soundFiles[MAX_SOUND_FILES][32];
+int  soundFileCount = 0;
 
 bool oledDirty = true;                // redraw OLED only when needed (SW I2C is slow)
 int  lastDrawnDay = -1;
@@ -235,24 +245,41 @@ void drawOled() {
 
   } else if (mode == MODE_SET_TIME) {
     oled.setFont(u8g2_font_logisoso22_tr);
-    drawCentered("SET TIME", 36);
+    drawCentered("SET TIME", 30);
+    char ampmLine[16];
+    snprintf(ampmLine, sizeof(ampmLine), "%d:%02d %s",
+             to12h(setHour), setMin, setHour < 12 ? "AM" : "PM");
+    oled.setFont(u8g2_font_helvB10_tr);
+    drawCentered(ampmLine, 48);
     oled.setFont(u8g2_font_6x10_tr);
-    drawCentered("HOUR+ / MIN+  SET=NEXT", 58);
+    drawCentered("HOUR+/MIN+ SET=NEXT", 62);
 
   } else if (mode == MODE_SET_ALARM) {
     oled.setFont(u8g2_font_logisoso22_tr);
     drawCentered("SET ALARM", 30);
+    char alarmLine[24];
+    snprintf(alarmLine, sizeof(alarmLine), "%d:%02d %s  %s",
+             to12h(alarmHour), alarmMin, alarmHour < 12 ? "AM" : "PM",
+             alarmEnabled ? "ON" : "OFF");
     oled.setFont(u8g2_font_helvB10_tr);
-    drawCentered(alarmEnabled ? "ALARM: ON" : "ALARM: OFF", 48);
+    drawCentered(alarmLine, 48);
     oled.setFont(u8g2_font_6x10_tr);
-    drawCentered("HOLD ALARM 3S = ON/OFF", 62);
+    drawCentered("HOLD 3S = ON/OFF", 62);
 
   } else {  // normal clock face
     oled.setFont(u8g2_font_logisoso24_tr);
-    drawCentered(daysOfWeek[now.dayOfTheWeek()], 26);
+    // Guard indexes: with no/failed RTC, now.month()/dayOfTheWeek() can be
+    // garbage (e.g. 165) and indexing past these arrays crashes the ESP32.
+    uint8_t dow = now.dayOfTheWeek();
+    uint8_t mon = now.month();
+    drawCentered(dow < 7 ? daysOfWeek[dow] : "---", 26);
 
-    snprintf(line, sizeof(line), "%s %d, %d",
-             monthNames[now.month() - 1], now.day(), now.year());
+    if (mon >= 1 && mon <= 12) {
+      snprintf(line, sizeof(line), "%s %d, %d",
+               monthNames[mon - 1], now.day(), now.year());
+    } else {
+      snprintf(line, sizeof(line), "NO RTC");
+    }
     oled.setFont(u8g2_font_helvB10_tr);
     drawCentered(line, 47);
 
@@ -299,9 +326,45 @@ void updateMatrix() {
 }
 
 // ---------------- Alarm / audio ----------------
+// ESP32-audioI2S calls this with its own internal status/error strings
+// (file not found, unsupported format, decoder errors, etc.) - without
+// this callback those messages are silently discarded.
+void audio_info(const char *info) {
+  Serial.printf("[AUDIO] %s\n", info);
+}
+
+bool hasAudioExtension(const char *name) {
+  size_t len = strlen(name);
+  if (len < 4) return false;
+  const char *ext = name + len - 4;
+  return (strcasecmp(ext, ".mp3") == 0) || (strcasecmp(ext, ".wav") == 0);
+}
+
+void scanSoundFiles() {
+  File dir = SD.open("/");
+  while (dir && soundFileCount < MAX_SOUND_FILES) {
+    File entry = dir.openNextFile();
+    if (!entry) break;
+    if (!entry.isDirectory() && hasAudioExtension(entry.name())) {
+      const char *name = entry.name();
+      if (name[0] == '/') snprintf(soundFiles[soundFileCount], sizeof(soundFiles[0]), "%s", name);
+      else                snprintf(soundFiles[soundFileCount], sizeof(soundFiles[0]), "/%s", name);
+      Serial.printf("[BOOT] found sound file: %s\n", soundFiles[soundFileCount]);
+      soundFileCount++;
+    }
+    entry.close();
+  }
+  if (dir) dir.close();
+  Serial.printf("[BOOT] %d sound file(s) found on SD\n", soundFileCount);
+}
+
 void startAudio() {
-  if (haveSound) {
-    audio.connecttoFS(SD, soundFile);
+  if (audioAvailable && soundFileCount > 0) {
+    int idx = random(soundFileCount);
+    Serial.printf("[AUDIO] starting playback: %s\n", soundFiles[idx]);
+    audio.connecttoFS(SD, soundFiles[idx]);
+  } else {
+    Serial.println("[AUDIO] startAudio() skipped - audio unavailable or no sound files - alarm will be silent");
   }
 }
 
@@ -314,7 +377,7 @@ void startRinging() {
 
 void stopRinging(bool snooze) {
   ringing = false;
-  audio.stopSong();
+  if (audioAvailable) audio.stopSong();
 
   if (snooze) {
     DateTime t = now + TimeSpan(0, 0, SNOOZE_MINUTES, 0);
@@ -328,7 +391,10 @@ void stopRinging(bool snooze) {
 }
 
 void checkAlarm() {
-  if (ringing || mode != MODE_NORMAL) return;
+  // Skip while actively on the SET ALARM screen - alarmHour/alarmMin are
+  // being live-edited there, so comparing them here would false-trigger
+  // the instant the in-progress value scrolls past the current time.
+  if (ringing || mode == MODE_SET_ALARM) return;
 
   int tH, tM;
   if (snoozeActive) {
@@ -342,6 +408,7 @@ void checkAlarm() {
     uint32_t key = (uint32_t)now.day() * 10000UL + now.hour() * 100 + now.minute();
     if (key != lastFiredKey) {
       lastFiredKey = key;
+      mode = MODE_NORMAL;   // kick out of any setup screen - the alarm always wins
       startRinging();
     }
   }
@@ -381,19 +448,24 @@ void handleButtons() {
         mode = MODE_SET_TIME;
         setHour = now.hour();
         setMin  = now.minute();
+        setTimeChanged = false;
         oledDirty = true;
       }
       pressed(B_HOUR); pressed(B_MIN);   // ignored here
       break;
 
     case MODE_SET_TIME:
-      if (pressed(B_HOUR)) setHour = (setHour + 1) % 24;
-      if (pressed(B_MIN))  setMin  = (setMin + 1) % 60;
+      if (pressed(B_HOUR)) { setHour = (setHour + 1) % 24; setTimeChanged = true; }
+      if (pressed(B_MIN))  { setMin  = (setMin + 1) % 60;  setTimeChanged = true; }
       if (pressed(B_SET)) {
-        // write the new time to the RTC, seconds reset to 0
-        rtc.adjust(DateTime(now.year(), now.month(), now.day(),
-                            setHour, setMin, 0));
-        now = rtc.now();
+        // only touch the RTC if the user actually changed the time -
+        // otherwise just passing through this screen would rewind the
+        // clock to whatever it read when this screen was entered
+        if (setTimeChanged) {
+          rtc.adjust(DateTime(now.year(), now.month(), now.day(),
+                              setHour, setMin, 0));
+          now = rtc.now();
+        }
         mode = MODE_SET_ALARM;
         oledDirty = true;
       }
@@ -413,6 +485,12 @@ void handleButtons() {
 // ---------------- Setup / loop ----------------
 void setup() {
   Serial.begin(115200);
+  delay(300);                    // give the serial monitor time to attach
+  Serial.println("[BOOT] setup() started");
+  Serial.printf("[BOOT] reset reason: %d\n", (int)esp_reset_reason());
+  Serial.printf("[BOOT] PSRAM found=%d, size=%u bytes\n", psramFound(), ESP.getPsramSize());
+  Serial.printf("[BOOT] free heap: %u bytes, largest free block: %u bytes\n",
+                 ESP.getFreeHeap(), ESP.getMaxAllocHeap());
 
   for (int i = 0; i < BTN_COUNT; i++) {
     pinMode(buttons[i].pin, INPUT_PULLUP);
@@ -424,50 +502,71 @@ void setup() {
     buttons[i].shortEvent   = false;
     buttons[i].longEvent    = false;
   }
+  Serial.println("[BOOT] buttons ok");
 
-  // Wire (hardware I2C) on 21/22 for the RTC - shared with the OLED's
-  // software I2C on the same pins. Works because the sketch is single-
-  // threaded, so the two never talk at the same time.
-  Wire.begin(OLED_SDA, OLED_SCL);
-
-  // I2C bus 1: 7-segment backpack
+  // I2C bus 1 (18/19): 7-segment backpack + DS3231 RTC.
+  // Pins 21/22 belong to the OLED's software I2C ALONE - do not
+  // call Wire.begin() on them, it wedges U8g2 on core 3.x.
   bus1.begin(BUS1_SDA, BUS1_SCL);
+  bus1.setTimeOut(50);
+  Serial.println("[BOOT] bus1 (18/19) ok");
 
-  oled.begin();
-
-  if (!rtc.begin(&Wire)) {
-    Serial.println("DS3231 not found on SDA=21 / SCL=22!");
+  if (!rtc.begin(&bus1)) {
+    Serial.println("[BOOT] DS3231 NOT FOUND on SDA=18 / SCL=19!");
+  } else {
+    Serial.println("[BOOT] RTC ok");
   }
   if (rtc.lostPower()) {
     rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    Serial.println("[BOOT] RTC was reset to compile time");
   }
 
+  oled.begin();
+  Serial.println("[BOOT] OLED ok");
+
   matrix.begin(0x70, &bus1);
+  Serial.println("[BOOT] 7-segment ok");
 
   loadPrefs();
+  Serial.println("[BOOT] prefs ok");
   applyBrightness();
+  Serial.println("[BOOT] brightness ok");
+  Serial.printf("[BOOT] free heap: %u bytes, largest free block: %u bytes\n",
+                 ESP.getFreeHeap(), ESP.getMaxAllocHeap());
 
   // SD card on custom SPI pins
   SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
   sdOk = SD.begin(SD_CS);
   if (sdOk) {
-    if      (SD.exists("/alarm.mp3")) { soundFile = "/alarm.mp3"; haveSound = true; }
-    else if (SD.exists("/alarm.wav")) { soundFile = "/alarm.wav"; haveSound = true; }
-    else Serial.println("SD OK but no /alarm.mp3 or /alarm.wav found");
+    Serial.println("[BOOT] SD card ok");
+    scanSoundFiles();
   } else {
-    Serial.println("SD card init failed - alarm will be silent");
+    Serial.println("[BOOT] SD card init FAILED - alarm will be silent");
   }
+  Serial.printf("[BOOT] free heap: %u bytes, largest free block: %u bytes\n",
+                 ESP.getFreeHeap(), ESP.getMaxAllocHeap());
 
-  audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
-  audio.setVolume(18);   // 0-21
+  randomSeed(esp_random());
+  audio.setBufsize(16000, 0);   // no PSRAM on this board - force a small RAM-only decode buffer
+  audioAvailable = audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
+  Serial.printf("[BOOT] audio.setPinout() returned %s\n", audioAvailable ? "true" : "false");
+  Serial.printf("[BOOT] free heap: %u bytes, largest free block: %u bytes\n",
+                 ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+  if (audioAvailable) {
+    audio.setVolume(21);   // 0-21, max
+    Serial.println("[BOOT] audio ok");
+  } else {
+    Serial.println("[BOOT] audio unavailable - alarm will be silent, everything else still works");
+  }
 
   now = rtc.now();
   drawOled();
   lastDrawnDay = now.day();
+  Serial.println("[BOOT] setup() complete");
 }
 
 void loop() {
-  audio.loop();          // keep the audio pipeline fed - call often, never delay()
+  if (audioAvailable) audio.loop();   // keep the audio pipeline fed - call often, never delay()
   updateButtons();
 
   uint32_t ms = millis();
@@ -482,7 +581,7 @@ void loop() {
   checkAlarm();
 
   // Loop the alarm sound while ringing
-  if (ringing && haveSound && !audio.isRunning() && ms - lastAudioRetry > 500) {
+  if (ringing && audioAvailable && soundFileCount > 0 && !audio.isRunning() && ms - lastAudioRetry > 500) {
     lastAudioRetry = ms;
     startAudio();
   }

@@ -34,14 +34,14 @@ A fully self-contained bedside alarm clock built on an ESP32, featuring a large 
 | Secondary display | Day of week, date, and alarm status on 1.3" SH1106 128x64 OLED |
 | Real-time clock | DS3231 with battery backup — keeps time through power loss |
 | Time setting | Set the RTC from the buttons — no recompile needed |
-| Alarm audio | Plays `/alarm.mp3` or `/alarm.wav` from a FAT32 microSD card, looping |
+| Alarm audio | Plays a random `.mp3` or `.wav` from the root of a FAT32 microSD card (up to 20 files), at full volume, until snoozed or stopped |
 | Snooze | Tap the Alarm button while ringing — 9 minutes (configurable in code) |
 | One-button alarm control | Tap = snooze, **hold 3 s** = alarm on/off — single button on GPIO 26 |
 | Brightness | 5 levels, cycled by button, applied to both displays |
 | Persistence | Alarm time, alarm on/off state, and brightness stored in ESP32 NVS (Preferences) — survive reset and power loss |
 | Retrigger prevention | Alarm will not fire again within the same minute; re-arms automatically the next day |
 | Non-blocking | No `delay()` in the main loop — `millis()` timing throughout, audio pipeline serviced continuously |
-| Serial debug | Boot status for RTC, SD, and sound file at 115200 baud |
+| Serial debug | `[BOOT]` lines for every subsystem, the reset reason and free heap, `[BTN]` button events and `[AUDIO]` playback messages at 115200 baud |
 
 ---
 
@@ -67,10 +67,10 @@ A fully self-contained bedside alarm clock built on an ESP32, featuring a large 
 
 | Function | Signal | GPIO | Direction |
 |---|---|---|---|
-| **I2C bus 0** — OLED (software I2C) + DS3231 (hardware `Wire`) | SDA | 21 | Bidirectional |
-| **I2C bus 0** — OLED (software I2C) + DS3231 (hardware `Wire`) | SCL | 22 | Output |
-| **I2C bus 1** — HT16K33 7-segment | SDA | 18 | Bidirectional |
-| **I2C bus 1** — HT16K33 7-segment | SCL | 19 | Output |
+| **OLED** — SH1106 (software I2C, alone on these pins) | SDA | 21 | Bidirectional |
+| **OLED** — SH1106 (software I2C, alone on these pins) | SCL | 22 | Output |
+| **I2C bus 1** (`TwoWire(1)`) — HT16K33 7-segment + DS3231 RTC | SDA | 18 | Bidirectional |
+| **I2C bus 1** (`TwoWire(1)`) — HT16K33 7-segment + DS3231 RTC | SCL | 19 | Output |
 | **Button** SET | — | 32 | Input (PULLUP) |
 | **Button** Hour+ | — | 33 | Input (PULLUP) |
 | **Button** Minute+ | — | 25 | Input (PULLUP) |
@@ -90,38 +90,39 @@ A fully self-contained bedside alarm clock built on an ESP32, featuring a large 
 
 ---
 
-### I2C Bus 0 — SH1106 OLED + DS3231 RTC (GPIO 21 / 22)
+### OLED — SH1106 alone (GPIO 21 / 22)
 
-The OLED runs **software (bit-banged) I2C** via U8g2, and the DS3231 runs on the hardware `Wire` peripheral — both on the same two pins. This works because the sketch is single-threaded, so the two drivers never talk at the same moment, and both release the lines between transactions.
+The OLED runs **software (bit-banged) I2C** via U8g2 on its own two pins. Nothing else shares them, and the sketch never calls `Wire.begin()` on 21/22: on ESP32 core 3.x a hardware `Wire` driver on the same pins wedges U8g2.
 
 ```
-ESP32 GPIO 21 (SDA) ──+── SH1106 SDA
+ESP32 GPIO 21 (SDA) ──── SH1106 SDA
+ESP32 GPIO 22 (SCL) ──── SH1106 SCL
+3.3 V               ──── SH1106 VCC
+GND                 ──── SH1106 GND
+```
+
+### I2C Bus 1 — HT16K33 7-Segment + DS3231 RTC (GPIO 18 / 19)
+
+Both run on the second hardware I2C peripheral (`TwoWire bus1(1)`, 50 ms timeout).
+
+```
+ESP32 GPIO 18 (SDA) ──+── HT16K33 D (SDA)
                       +── DS3231 SDA
-
-ESP32 GPIO 22 (SCL) ──+── SH1106 SCL
+ESP32 GPIO 19 (SCL) ──+── HT16K33 C (SCL)
                       +── DS3231 SCL
-```
-
-> If you ever see time hiccups or audio stutter while the alarm rings, moving the DS3231 to bus 1 (GPIO 18/19, `rtc.begin(&bus1)`) is the first fix to try — the shared arrangement is convenient but slightly fragile across core versions.
-
-### I2C Bus 1 — HT16K33 7-Segment (GPIO 18 / 19)
-
-```
-ESP32 GPIO 18 ──── HT16K33 D (SDA)
-ESP32 GPIO 19 ──── HT16K33 C (SCL)
 5 V (VIN)     ──── HT16K33 +
-GND           ──── HT16K33 -
-3.3 V         ──── HT16K33 VIO
+3.3 V         ──── HT16K33 VIO, DS3231 VCC
+GND           ──── HT16K33 -, DS3231 GND
 ```
 
 **I2C addresses — no conflicts:**
 
-| Address | Device | Bus |
+| Address | Device | Pins |
 |---|---|---|
-| 0x3C | SH1106 OLED (try 0x3D if init fails) | 0 (GPIO 21/22) |
-| 0x57 | AT24C32 EEPROM on RTC module (unused) | 0 |
-| 0x68 | DS3231 RTC | 0 |
-| 0x70 | HT16K33 7-segment backpack | 1 (GPIO 18/19) |
+| 0x3C | SH1106 OLED (try 0x3D if init fails) | GPIO 21/22 (software I2C) |
+| 0x57 | AT24C32 EEPROM on RTC module (unused) | bus 1 (GPIO 18/19) |
+| 0x68 | DS3231 RTC | bus 1 (GPIO 18/19) |
+| 0x70 | HT16K33 7-segment backpack | bus 1 (GPIO 18/19) |
 
 ### MicroSD Card Breakout (SPI, custom pins)
 
@@ -197,7 +198,7 @@ This library is not in the Arduino Library Manager:
 
 2. **Install the libraries** listed in [Library Requirements](#library-requirements)
 
-3. **Open** `alarm_clock.ino` in Arduino IDE
+3. **Open** `alarm_clock_final.ino` in Arduino IDE (it will offer to put it in a folder of the same name: accept)
 
 4. **Select your board:** Tools -> Board -> **ESP32 Arduino -> ESP32 Dev Module**
 
@@ -239,7 +240,7 @@ The DS3231 retains time through power loss using its coin-cell battery (typicall
 
 1. Press **SET** once — the 7-segment blinks and the OLED shows `SET TIME`
 2. Use **Hour+** and **Minute+** to dial in the current time
-3. Press **SET** — the RTC is written (seconds reset to 0) and you move on to alarm setting
+3. Press **SET** — if you changed the time, the RTC is written (seconds reset to 0); either way you move on to alarm setting
 4. Press **SET** again to return to the normal clock
 
 ---
@@ -249,17 +250,16 @@ The DS3231 retains time through power loss using its coin-cell battery (typicall
 1. **Format** the microSD card as **FAT32** (not exFAT, not NTFS)
    - Windows: right-click the drive -> Format -> FAT32
    - macOS: Disk Utility -> Erase -> MS-DOS (FAT)
-2. **Place the alarm sound at the root** of the card (not inside any folder):
-   - `/alarm.mp3` — tried first
-   - `/alarm.wav` — tried if MP3 not found
+2. **Put one or more `.mp3` or `.wav` files at the root** of the card (not inside any folder). Any names work; the sketch reads up to 20 and plays one at random each time the alarm rings. Keep names under about 30 characters.
 3. Insert the card into the breakout before powering on
 
 The sketch reports SD status on boot via Serial:
 ```
-SD card init failed - alarm will be silent
-SD OK but no /alarm.mp3 or /alarm.wav found
+[BOOT] SD card ok
+[BOOT] found sound file: /birds.mp3
+[BOOT] 1 sound file(s) found on SD
 ```
-(No message means the card and sound file were found.)
+or `[BOOT] SD card init FAILED - alarm will be silent`.
 
 ---
 
@@ -267,12 +267,14 @@ SD OK but no /alarm.mp3 or /alarm.wav found
 
 | File | Format requirements |
 |---|---|
-| `/alarm.mp3` | MP3, any standard bitrate |
-| `/alarm.wav` | PCM WAV, 8–48 kHz, mono or stereo, 16-bit |
+| `*.mp3` | MP3, any standard bitrate |
+| `*.wav` | PCM WAV, 8–48 kHz, mono or stereo, 16-bit |
 
-The alarm sound **loops automatically** until snoozed or dismissed. Volume is set in code via `audio.setVolume(18)` (range 0–21).
+When a file ends, another random one starts, until the alarm is snoozed or stopped. Volume is `audio.setVolume(21)`, the maximum (range 0–21). The board has no PSRAM, so the decoder runs with a small RAM-only buffer (`audio.setBufsize(16000, 0)`).
 
-**If no audio file is present or the SD card fails to initialize**, the alarm still triggers — both displays flash — but silently. Check the Serial output at boot to confirm the sound file was found.
+**There is no backup tone.** If the card has no `.mp3`/`.wav` files, fails to initialize, or the audio driver fails to start, the alarm still triggers — both displays flash — but silently. Check the Serial output at boot.
+
+> At full volume the amp can draw enough to brown out a weak supply. If the ESP32 restarts when the alarm starts (the `[BOOT]` lines appear again, reset reason 9), use a 2 A USB supply or lower `setVolume()`.
 
 ---
 
@@ -287,7 +289,7 @@ The alarm sound **loops automatically** until snoozed or dismissed. Volume is se
 | 2nd press | Alarm setting | Alarm time (blinking) | `SET ALARM` + ON/OFF |
 | 3rd press | Back to normal | Current time | Day, date, alarm status |
 
-Leaving time-setting mode writes the new time to the DS3231 with seconds zeroed.
+Leaving time-setting mode writes the new time to the DS3231 with seconds zeroed, but only if Hour+ or Minute+ was pressed: passing through the screen doesn't rewind the clock. When the alarm fires during a setting screen (other than SET ALARM), it drops back to the normal clock.
 
 ### Buttons
 
@@ -329,15 +331,24 @@ The OLED redraws **only when its content changes** (date rollover, mode change, 
 
 ## Serial Debug Output
 
-Open the Serial Monitor at **115200 baud**. The sketch reports problems at boot:
+Open the Serial Monitor at **115200 baud**. Every boot prints a `[BOOT]` line per step, so a hang shows exactly where it stopped:
 
 ```
-DS3231 not found on SDA=21 / SCL=22!
-SD card init failed - alarm will be silent
-SD OK but no /alarm.mp3 or /alarm.wav found
+[BOOT] setup() started
+[BOOT] reset reason: 1
+[BOOT] PSRAM found=0, size=0 bytes
+[BOOT] buttons ok
+[BOOT] bus1 (18/19) ok
+[BOOT] RTC ok
+[BOOT] OLED ok
+[BOOT] 7-segment ok
+[BOOT] SD card ok
+[BOOT] 1 sound file(s) found on SD
+[BOOT] audio ok
+[BOOT] setup() complete
 ```
 
-A clean boot prints nothing — no news is good news. The ESP32-audioI2S library additionally prints its own stream/decoder info when the alarm sound starts.
+Problems show as `[BOOT] DS3231 NOT FOUND on SDA=18 / SCL=19!`, `[BOOT] SD card init FAILED - alarm will be silent` or `[BOOT] audio unavailable ...`. Free heap is printed after each big step. While running, `[BTN]` lines show every press, release and long hold, and `[AUDIO]` lines show which file plays plus the ESP32-audioI2S library's own messages (file not found, unsupported format, decoder errors).
 
 ---
 
@@ -361,14 +372,14 @@ A clean boot prints nothing — no news is good news. The ESP32-audioI2S library
 - Set the correct time from the buttons (SET -> Hour+/Minute+ -> SET)
 
 ### `DS3231 not found` on Serial
-- Check SDA/SCL wiring to GPIO 21/22 and module power
-- If it persists only during alarm playback, move the RTC to bus 1 (GPIO 18/19) and change `rtc.begin(&Wire)` to `rtc.begin(&bus1)`
+- Check SDA/SCL wiring to GPIO 18/19 (shared with the 7-segment) and module power
+- Run an I2C scanner with `Wire.begin(18, 19)`: it should list 0x68 and 0x70 (and 0x57)
 
 ### No sound when alarm triggers
-- Check Serial at boot for SD/sound-file messages
-- Confirm the file is at the card root, named exactly `alarm.mp3` or `alarm.wav`
+- Check Serial at boot for the SD and sound-file lines, and the `[AUDIO]` lines when it rings
+- Confirm the files are at the card root and end in `.mp3` or `.wav`
 - Verify amp wiring (BCLK=4, LRC=16, DIN=17) and that VIN has 5 V
-- Raise `audio.setVolume()` (max 21)
+- Volume is already at the maximum, `audio.setVolume(21)`
 
 ### Alarm does not trigger
 - Hold the Alarm button (GPIO 26) for 3 seconds until the OLED shows `ALARM h:mm`
